@@ -1,13 +1,17 @@
 #ifndef KV_H
 #define KV_H
 
+#include <stddef.h>
+
 #define KV_MAX_KEY_LEN 1024u
 #define KV_MAX_VALUE_LEN (1024u * 1024u)
 
-#include <stddef.h>
-
 typedef struct kv_db kv_db;
 
+/*
+ * Every function reports its outcome as a kv_status.
+ * On KV_IO_ERROR, errno holds the OS error from the failing call.
+ */
 typedef enum {
     KV_OK = 0,               // Operation succeeded
     KV_NOT_FOUND,            // Requested key doesn't exist
@@ -23,52 +27,107 @@ typedef enum {
 } kv_status;
 
 /*
- * Opens up database specified at path, and loads into out_db
+ * Opens the existing database at path and rebuilds its index from the log.
  *
- * On success, database is loaded into out_db
- * On failure, return kv_status error status, and sets out_db to NULL
+ * path and out_db must be non-NULL. Caller retains ownership of path.
+ * On KV_OK, *out_db is a handle the caller must release with kv_close.
+ * On any failure, *out_db is NULL and no resources are held.
  *
- * Parameters, path and out_db, should not be NULL
- * Caller retains ownership of path
+ * Returns:
+ *   KV_INVALID_ARGUMENT    path or out_db is NULL
+ *   KV_IO_ERROR            file missing (errno ENOENT) or a read failed
+ *   KV_UNSUPPORTED_FORMAT  file header is short, has the wrong magic,
+ *                          an unknown version, or unsupported flags
+ *   KV_CORRUPT             a record in the log fails validation
+ *   KV_OUT_OF_MEMORY       index could not be rebuilt in memory
  */
 kv_status kv_open(const char *path, kv_db **out_db);
 
 /*
- * Creates an empty database, if one doesn't already exist
+ * Creates a new, empty database at path and opens it.
  *
- * On success you get a handle to an empty database, ready for kv_put. 
- * On failure, *out_db is NULL.
+ * path and out_db must be non-NULL. Caller retains ownership of path.
+ * Never overwrites: fails if a file already exists at path.
+ * On KV_OK, *out_db is a handle the caller must release with kv_close.
+ * On any failure, *out_db is NULL and no resources are held.
+ *
+ * Returns:
+ *   KV_INVALID_ARGUMENT    path or out_db is NULL
+ *   KV_IO_ERROR            path already exists (errno EEXIST),
+ *                          or creating/writing/syncing the file failed
+ *   KV_OUT_OF_MEMORY       handle could not be allocated
  */
 kv_status kv_create(const char *path, kv_db **out_db);
 
 /*
  * Releases all database resources and consumes the handle.
- * The caller must not use db afterward, even on failure.
  *
- * *db will be set to NULL
+ * db must be non-NULL. If *db is NULL, does nothing and returns KV_OK.
+ * *db is always set to NULL, even on failure; the caller must not use
+ * the old handle afterward.
+ *
+ * Returns:
+ *   KV_OK
+ *   KV_INVALID_ARGUMENT    db is NULL
+ *   KV_IO_ERROR            closing the file failed (resources still released)
  */
 kv_status kv_close(kv_db **db);
 
 /*
- * Copy any key bytes retained in the index. Caller buffers remain caller-owned 
- * and are needed only for the call. Replacing a key changes the logical value 
- * after the persistence step succeeds.
+ * Stores value under key, replacing any existing value.
+ *
+ * key: 1..KV_MAX_KEY_LEN bytes; may contain zero bytes.
+ * value: 0..KV_MAX_VALUE_LEN bytes; may be NULL only if val_len is 0.
+ * Caller retains ownership of key and value; they are only read during
+ * the call.
+ * On any failure, the previous value for key (if any) is unchanged.
+ *
+ * Returns:
+ *   KV_OK
+ *   KV_INVALID_ARGUMENT    db or key is NULL, key_len is 0,
+ *                          or value is NULL with val_len > 0
+ *   KV_TOO_LARGE           key_len or val_len exceeds its limit
+ *   KV_OUT_OF_MEMORY       allocation failed
+ *   KV_IO_ERROR            writing to the log failed
  */
-kv_status kv_put(kv_db *db, const void *key, size_t key_len, const void *value, size_t val_len);
+kv_status kv_put(kv_db *db, const void *key, size_t key_len,
+                 const void *value, size_t val_len);
 
 /*
- * Return a newly allocated copy owned by the caller, released with kv_free. 
+ * Looks up key and returns a copy of its value.
  *
- * Initialize outputs on every path. Missing keys return NOT_FOUND. 
- * An empty value returns length zero and a null pointer, with OK status.
+ * key: 1..KV_MAX_KEY_LEN bytes; may contain zero bytes.
+ * out_value and out_len must be non-NULL.
+ * On KV_OK, *out_value is a new copy owned by the caller, released with
+ * kv_free. An empty value is KV_OK with *out_value NULL and *out_len 0.
+ * On any failure, *out_value is NULL and *out_len is 0.
+ *
+ * Returns:
+ *   KV_OK
+ *   KV_NOT_FOUND           key is not in the database
+ *   KV_INVALID_ARGUMENT    db, key, out_value, or out_len is NULL,
+ *                          or key_len is 0
+ *   KV_TOO_LARGE           key_len exceeds KV_MAX_KEY_LEN
+ *   KV_OUT_OF_MEMORY       copy could not be allocated
+ *   KV_IO_ERROR            reading the value from the log failed
  */
-kv_status kv_get(kv_db *db, const void *key, size_t key_len, void **out_value, size_t *out_len);
+kv_status kv_get(kv_db *db, const void *key, size_t key_len,
+                 void **out_value, size_t *out_len);
 
 /*
- * Append a tombstone for an existing key and remove it from the 
- * index after synchronization succeeds. 
+ * Removes key from the database.
  *
- * Deleting a missing key returns NOT_FOUND without writing.
+ * key: 1..KV_MAX_KEY_LEN bytes; may contain zero bytes.
+ * On KV_OK, later kv_get calls for key return KV_NOT_FOUND.
+ * Deleting a missing key returns KV_NOT_FOUND and writes nothing.
+ * On any other failure, key keeps its previous value.
+ *
+ * Returns:
+ *   KV_OK
+ *   KV_NOT_FOUND           key is not in the database
+ *   KV_INVALID_ARGUMENT    db or key is NULL, or key_len is 0
+ *   KV_TOO_LARGE           key_len exceeds KV_MAX_KEY_LEN
+ *   KV_IO_ERROR            writing to the log failed
  */
 kv_status kv_delete(kv_db *db, const void *key, size_t key_len);
 
